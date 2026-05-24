@@ -1,9 +1,30 @@
 import express from "express";
+import multer from "multer";
+import fs from "fs";
+import path from "path";
 
 import crypto from "crypto";
 
 const createCampaignRoutes = ({ db, authMiddleware }) => {
   const router = express.Router();
+
+  const tokensDir = path.join(process.cwd(), "uploads", "tokens");
+
+  if (!fs.existsSync(tokensDir)) {
+    fs.mkdirSync(tokensDir, { recursive: true });
+  }
+
+  const tokenStorage = multer.diskStorage({
+    destination: (req, file, cb) => {
+      cb(null, tokensDir);
+    },
+    filename: (req, file, cb) => {
+      const ext = path.extname(file.originalname);
+      cb(null, `campaign-${req.params.campaignId}-token-${Date.now()}${ext}`);
+    },
+  });
+
+  const uploadToken = multer({ storage: tokenStorage });
 
   router.post("/campaign", authMiddleware, async (req, res) => {
     try {
@@ -17,8 +38,9 @@ const createCampaignRoutes = ({ db, authMiddleware }) => {
       const inviteToken = crypto.randomUUID();
 
       const result = await db.run(
-        `INSERT INTO campaigns (name, overview, invite_token, created_by)
-       VALUES (?, ?, ?, ?)`,
+        `
+        INSERT INTO campaigns (name, overview, invite_token, created_by)
+        VALUES (?, ?, ?, ?)`,
         [name, overview || "", inviteToken, userId],
       );
 
@@ -41,7 +63,7 @@ const createCampaignRoutes = ({ db, authMiddleware }) => {
       const { name, overview } = req.body;
       const userId = req.user.id;
 
-      const campaign = await db.get("SELECT * FROM campaigns WHERE id = ?", [
+      const campaign = await db.get(`SELECT * FROM campaigns WHERE id = ?`, [
         id,
       ]);
 
@@ -50,13 +72,13 @@ const createCampaignRoutes = ({ db, authMiddleware }) => {
       }
 
       if (campaign.created_by !== userId) {
-        return res.status(403).json({ error: "Unathorized" });
+        return res.status(403).json({ error: "Unauthorized" });
       }
 
       await db.run(
-        `UPDATE campaigns
-        SET name = ?,
-        overview = ?
+        `
+        UPDATE campaigns
+        SET name = ?, overview = ?
         WHERE id = ?`,
         [name, overview, id],
       );
@@ -85,15 +107,15 @@ const createCampaignRoutes = ({ db, authMiddleware }) => {
 
       const party = await db.all(
         `
-      SELECT
-        c.id as character_id,
-        c.name as character_name,
-        u.username,
-        c.user_id
-      FROM campaign_characters cc
-      JOIN characters c ON cc.character_id = c.id
-      JOIN users u ON c.user_id = u.id
-      WHERE cc.campaign_id = ?`,
+        SELECT
+          c.id as character_id,
+          c.name as character_name,
+          u.username,
+          c.user_id
+        FROM campaign_characters cc
+        JOIN characters c ON cc.character_id = c.id
+        JOIN users u ON c.user_id = u.id
+        WHERE cc.campaign_id = ?`,
         [req.params.id],
       );
 
@@ -123,7 +145,7 @@ const createCampaignRoutes = ({ db, authMiddleware }) => {
       }
 
       const campaign = await db.get(
-        "SELECT * FROM campaigns WHERE invite_token = ?",
+        `SELECT * FROM campaigns WHERE invite_token = ?`,
         [token],
       );
 
@@ -140,7 +162,8 @@ const createCampaignRoutes = ({ db, authMiddleware }) => {
       }
 
       await db.run(
-        `INSERT OR IGNORE INTO campaign_characters (campaign_id, character_id)
+        `
+        INSERT OR IGNORE INTO campaign_characters (campaign_id, character_id)
         VALUES (?, ?)`,
         [campaign.id, characterId],
       );
@@ -192,6 +215,37 @@ const createCampaignRoutes = ({ db, authMiddleware }) => {
     }
   });
 
+  router.delete("/campaign/:id", authMiddleware, async (req, res) => {
+    try {
+      const { id } = req.params;
+      const userId = req.user.id;
+
+      const campaign = await db.get("SELECT * FROM campaigns WHERE id = ?", [
+        id,
+      ]);
+
+      if (!campaign) {
+        return res.status(404).json({ error: "Campaign not found " });
+      }
+
+      if (campaign.created_by !== userId) {
+        return res.status(403).json({ error: "Unauthorized" });
+      }
+
+      await db.run("DELETE FROM campaign_characters WHERE campaign_id = ?", [
+        id,
+      ]);
+      await db.run("DELETE FROM campaign_tokens WHERE campaign_id = ?", [id]);
+      await db.run("DELETE FROM sessions WHERE campaign_id = ?", [id]);
+      await db.run("DELETE FROM campaigns WHERE id = ?", [id]);
+
+      res.json({ success: true });
+    } catch (err) {
+      console.error(err);
+      res.status(500).json({ error: "Failed to delete campaign" });
+    }
+  });
+
   router.delete(
     "/campaign/:campaignId/character/:characterId",
     authMiddleware,
@@ -200,7 +254,7 @@ const createCampaignRoutes = ({ db, authMiddleware }) => {
         const { campaignId, characterId } = req.params;
         const userId = req.user.id;
 
-        const campaign = await db.get("SELECT * FROM campaigns WHERE id = ?", [
+        const campaign = await db.get(`SELECT * FROM campaigns WHERE id = ?`, [
           campaignId,
         ]);
 
@@ -213,7 +267,8 @@ const createCampaignRoutes = ({ db, authMiddleware }) => {
         }
 
         await db.run(
-          `DELETE FROM campaign_characters
+          `
+          DELETE FROM campaign_characters
           WHERE campaign_id = ? AND character_id =?`,
           [campaignId, characterId],
         );
@@ -257,6 +312,128 @@ const createCampaignRoutes = ({ db, authMiddleware }) => {
       }
     },
   );
+
+  router.post(
+    "/campaign/:campaignId/token",
+    authMiddleware,
+    uploadToken.single("image"),
+    async (req, res) => {
+      try {
+        const { campaignId } = req.params;
+        const { name, frame } = req.body;
+        const userId = req.user.id;
+
+        if (!name.trim()) {
+          return res.status(400).json({ error: "Token name is required" });
+        }
+
+        if (!frame) {
+          return res.status(400).json({ error: "Token frame is required" });
+        }
+
+        if (!req.file) {
+          return res.status(400).json({ error: "Token image is required" });
+        }
+
+        const campaign = await db.get(`SELECT * FROM campaigns WHERE id = ?`, [
+          campaignId,
+        ]);
+
+        if (!campaign) {
+          return res.status(404).json({ error: "Campaign not found" });
+        }
+
+        if (campaign.created_by !== userId) {
+          return res.status(403).json({ error: "Not allowed" });
+        }
+
+        const imageUrl = `/uploads/tokens/${req.file.filename}`;
+
+        const result = await db.run(
+          `
+          INSERT INTO campaign_tokens
+          (campaign_id, name, frame, image_url)
+          VALUES (?, ?, ?, ?)`,
+          [campaignId, name.trim(), frame, imageUrl],
+        );
+
+        const token = await db.get(
+          `SELECT * FROM campaign_tokens WHERE id = ?`,
+          [result.lastID],
+        );
+
+        res.json(token);
+      } catch (err) {
+        console.error(err);
+        res.status(500).json({ error: "Failed to create token" });
+      }
+    },
+  );
+
+  router.get(
+    "/campaign/:campaignId/tokens",
+    authMiddleware,
+    async (req, res) => {
+      try {
+        const { campaignId } = req.params;
+
+        const tokens = await db.all(
+          `
+          SELECT * 
+          FROM campaign_tokens
+          WHERE campaign_id = ?
+          ORDER BY created_at ASC`,
+          [campaignId],
+        );
+
+        res.json(tokens);
+      } catch (err) {
+        console.error(err);
+        res.status(500).json({ error: "Failed to fetch tokens" });
+      }
+    },
+  );
+
+  router.delete("/campaign-token/:id", authMiddleware, async (req, res) => {
+    try {
+      const { id } = req.params;
+      const userId = req.user.id;
+
+      const token = await db.get(
+        `
+        SELECT 
+          ct.*,
+          c.created_by
+        FROM campaign_tokens ct
+        JOIN campaigns c ON ct.campaign_id = c.id
+        WHERE ct.id = ?`,
+        [id],
+      );
+
+      if (!token) {
+        return res.status(404).json({ error: "Token not found " });
+      }
+
+      if (token.created_by !== userId) {
+        return res.status(403).json({ error: "Not allowed" });
+      }
+
+      const relativePath = token.image_url.replace(/^\/uploads\//, "");
+
+      const filePath = path.join(process.cwd(), "uploads", relativePath);
+
+      if (fs.existsSync(filePath)) {
+        fs.unlinkSync(filePath);
+      }
+
+      await db.run(`DELETE FROM campaign_tokens WHERE id = ?`, [id]);
+
+      res.json({ success: true });
+    } catch (err) {
+      console.error(err);
+      res.status(500).json({ error: "Failed to delete token" });
+    }
+  });
 
   return router;
 };

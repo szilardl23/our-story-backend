@@ -1,24 +1,49 @@
 import express from "express";
+import path from "path";
 import cors from "cors";
 import dotenv from "dotenv";
+import http from "http";
+
+import { Server } from "socket.io";
 
 import { initDB } from "./config/db.js";
 import { createNpcAgent } from "./services/npcAgent.js";
 import { getMemory, saveMessage } from "./services/memory.js";
 import authMiddleware from "./middleware/authMiddleware.js";
+import setupSocket from "./socket/socket.js";
 
 import createAuthRoutes from "./routes/authRoutes.js";
 import createNpcRoutes from "./routes/npcRoutes.js";
 import createCharacterRoutes from "./routes/characterRoutes.js";
 import createCampaignRoutes from "./routes/campaignRoutes.js";
 import createSessionRoutes from "./routes/sessionRouter.js";
+import createHomebrewRoutes from "./routes/homebrewRoutes.js";
+import { createDmAssistantRoutes } from "./routes/dmAssistantRoutes.js";
 
 dotenv.config();
 
 const app = express();
 
-app.use(cors());
+app.use(
+  cors({
+    origin: "http://localhost:3000",
+    credentials: true,
+  }),
+);
+
 app.use(express.json());
+
+const server = http.createServer(app);
+
+const io = new Server(server, {
+  cors: {
+    origin: "http://localhost:3000",
+    methods: ["GET", "POST"],
+    credentials: true,
+  },
+});
+
+setupSocket(io);
 
 let db;
 
@@ -49,15 +74,30 @@ initDB().then((database) => {
   const sessionRoutes = createSessionRoutes({
     db,
     authMiddleware,
+    io,
   });
+
+  const homebrewRoutes = createHomebrewRoutes({
+    db,
+    authMiddleware,
+  });
+
+  const dmAssistantRoutes = createDmAssistantRoutes({
+    db,
+    authMiddleware,
+  });
+
+  app.use("/uploads", express.static(path.join(process.cwd(), "uploads")));
 
   app.use("/api", authRoutes);
   app.use("/api", npcRoutes);
   app.use("/api", characterRoutes);
   app.use("/api", campaignRoutes);
   app.use("/api", sessionRoutes);
+  app.use("/api", homebrewRoutes);
+  app.use("/api", dmAssistantRoutes);
 
-  app.listen(process.env.PORT, () => {
-    console.log(`Server running on port ${process.env.PORT}`);
+  server.listen(process.env.PORT, () => {
+    console.log(`Server is running on port ${process.env.PORT}`);
   });
 });
