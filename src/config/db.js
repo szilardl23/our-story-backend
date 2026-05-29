@@ -183,7 +183,7 @@ export async function initDB() {
         monster_data TEXT NOT NULL,
         created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
         updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
-        FOREIGN KEY(user_id) REFERENCES users(id) on DELETE CASCADE      
+        FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE CASCADE      
       )
     `);
 
@@ -195,7 +195,7 @@ export async function initDB() {
         spell_data TEXT NOT NULL,
         created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
         updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
-        FOREIGN KEY(user_id) REFERENCES users(id) on DELETE CASCADE      
+        FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE CASCADE      
       )
     `);
 
@@ -207,7 +207,7 @@ export async function initDB() {
         equipment_data TEXT NOT NULL,
         created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
         updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
-        FOREIGN KEY(user_id) REFERENCES users(id) on DELETE CASCADE      
+        FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE CASCADE      
       )
     `);
 
@@ -218,7 +218,44 @@ export async function initDB() {
         role TEXT NOT NULL CHECK(role IN ('user', 'assistant')),
         content TEXT NOT NULL,
         created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
-        FOREIGN KEY(session_id) REFERENCES session(id) on DELETE CASCADE      
+        FOREIGN KEY(session_id) REFERENCES session(id) ON DELETE CASCADE      
+      )
+    `);
+
+    await db.exec(`
+      CREATE TABLE IF NOT EXISTS session_recaps (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        session_id INTEGER NOT NULL,
+        campaign_id INTEGER NOT NULL,
+        recap TEXT NOT NULL,
+        created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+        updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+        UNIQUE(session_id),
+        FOREIGN KEY(session_id) REFERENCES session(id) ON DELETE CASCADE,
+        FOREIGN KEY(campaign_id) REFERENCES campaign(id) ON DELETE CASCADE      
+      )
+    `);
+
+    await db.exec(`
+      CREATE TABLE IF NOT EXISTS npc_memories (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        campaign_id INTEGER NOT NULL,
+        npc_name TEXT NOT NULL,
+        memory TEXT NOT NULL,
+        created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+        updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
+      )
+    `);
+
+    await db.exec(`
+      CREATE TABLE IF NOT EXISTS user_ai_settings (
+        user_id INTEGER PRIMARY KEY,
+        provider TEXT NOT NULL DEFAULT 'ollama',
+        base_url TEXT,
+        model TEXT NOT NULL DEFAULT 'llama3',
+        created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+        updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+        FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE CASCADE
       )
     `);
 
@@ -268,6 +305,8 @@ export async function initDB() {
     await addColumn("characters", "spell_save_dc", "TEXT");
     await addColumn("characters", "spell_attack_bonus", "TEXT");
     await addColumn("characters", "equipment_items", "TEXT");
+    await addColumn("user_ai_settings", "api_key", "TEXT");
+    await addColumn("user_ai_settings", "provider", "TEXT DEFAULT 'ollama'");
 
     await migrateEncounterParticipantsTypeConstraint();
   }

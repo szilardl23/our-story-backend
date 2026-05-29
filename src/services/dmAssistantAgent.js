@@ -98,17 +98,123 @@ const formatHomebrewMonsters = (homebrewMonsters = []) => {
     .join("\n");
 };
 
+const formatPreviousSessionRecaps = (recaps = []) => {
+  if (!recaps.length) {
+    return "No previous session recaps available.";
+  }
+
+  return recaps
+    .map(
+      (recap, index) =>
+        `${index + 1}. ${recap.sessionName || `Session ${recap.sessionId}`}:
+${recap.recap}`,
+    )
+    .join("\n\n");
+};
+
+const stripToolSyntax = (text = "", shouldTrim = false) => {
+  const cleaned = text.replace(/\[TOOL:[^\]]+\]/g, "");
+
+  return shouldTrim ? cleaned.trim() : cleaned;
+};
+
+const readOllamaStream = async (
+  response,
+  onChunk,
+  { hideUntilDone = false } = {},
+) => {
+  let fullText = "";
+
+  const decoder = new TextDecoder();
+
+  for await (const chunk of response.body) {
+    const text = decoder.decode(chunk);
+    const lines = text.split("\n").filter(Boolean);
+
+    for (const line of lines) {
+      const data = JSON.parse(line);
+      const content = data.message?.content || "";
+
+      if (!content) continue;
+
+      fullText += content;
+
+      if (!hideUntilDone && onChunk) {
+        onChunk(content);
+      }
+    }
+  }
+
+  return fullText;
+};
+
+const readAiStream = async (
+  response,
+  onChunk,
+  { provider = "ollama", hideUntilDone = false } = {},
+) => {
+  let fullText = "";
+
+  const decoder = new TextDecoder();
+
+  for await (const chunk of response.body) {
+    const text = decoder.decode(chunk);
+    const lines = text.split("\n").filter(Boolean);
+
+    for (const line of lines) {
+      if (provider === "openai" || provider === "openai-compatible") {
+        if (!line.startsWith("data: ")) continue;
+
+        const raw = line.replace("data: ", "").trim();
+
+        if (raw === "[DONE]") continue;
+
+        const data = JSON.parse(raw);
+        const content = data.choices?.[0]?.delta?.content || "";
+
+        if (!content) continue;
+
+        fullText += content;
+
+        if (!hideUntilDone && onChunk) {
+          onChunk(content);
+        }
+
+        continue;
+      }
+
+      const data = JSON.parse(line);
+      const content = data.message?.content || "";
+
+      if (!content) continue;
+
+      fullText += content;
+
+      if (!hideUntilDone && onChunk) {
+        onChunk(content);
+      }
+    }
+  }
+
+  return fullText;
+};
+
 export const createDmAssistantAgent =
   () =>
   async ({
+    aiClient,
+    aiProvider = "ollama",
     db,
     sessionId,
+    campaignId,
     dmNotes,
     timelineContext = [],
     partyContext = [],
     homebrewMonsters = [],
+    previousSessionRecaps = [],
     userPrompt,
     history = [],
+    onToken,
   }) => {
     const systemPrompt = `
     You are a helpful Dungeons & Dragons DM assistant.
@@ -137,6 +243,54 @@ export const createDmAssistantAgent =
       I found something.
 
     - Use searchTimeline when the DM asks whether something happened before, what clues were given, who appeared earlier, or what unresolved events exist
+
+    - You may search long-term campaign memory using this exact format:
+      [TOOL:searchCampaignMemory search terms]
+
+    - Use searchCampaignMemory when the DM asks about events, NPCs, clues, hooks, villains, factions, or consequences from previous sessions.
+
+    - If you need long-term campaign memory, respond with ONLY the searchCampaignMemory tool call and no additional text.
+
+      Correct example:
+      [TOOL:searchCampaignMemory necromancer ally]
+
+      Incorrect examples:
+      Let me check old sessions.
+      [TOOL:searchCampaignMemory necromancer ally]
+
+      [TOOL:searchCampaignMemory necromancer ally]
+      I found something.
+
+    - Use previous session recaps as campaign memory
+    - Treat previous session recaps as high-level campaign history, not current-session events
+    - Prefer current session timeline for what happened today
+
+    - Prioritize memory sources in this order:
+      1. Current session timeline
+      2. Current session recaps/context
+      3. NPC memory
+      4. Campaign memory from previous sessions
+      5. General assumptions
+
+    - You may retrieve persistent NPC memory using this exact format:
+      [TOOL:getNpcMemory NPC Name]
+
+    - Use getNpcMemory when the DM asks about an NPC's history, personality, motivations, relationships, secrets, development, opinions, or previous interactions
+
+    - If you need NPC memory, respond with ONLY the getNpcMemory tool call and no additional text
+
+      Correct example:
+      [TOOL:getNpcMemory tavern keeper]
+
+      Incorrect examples:
+      Let me check the NPC memory.
+      [TOOL:getNpcMemory tavern keeper]
+
+      [TOOL:getNpcMemory tavern keeper]
+      He distrusts clerics.
+
+    - Use searchTimeline for recent/current session continuity
+    - Use searchCampaignMemory for older campaign continuity across sessions
     - Treat summaries as confirmed story memory
     - Treat encounters as confirmed combat/mechanical memory
     - Use party level, HP, previous encounters, monster CR, XP, AC, HP, resistances, actions, and legendary actions when judging difficulty or suggesting tactics
@@ -195,10 +349,18 @@ export const createDmAssistantAgent =
       [TOOL:rollDice 1d20+5]
       The result is 17.
 
+    - For advantage, use:
+      [TOOL:rollDice 1d20+4 advantage]
+
+    - For disadvantage, use:
+      [TOOL:rollDice 1d20+4 disadvantage]
+
     - Supported dice: d4, d6, d8, d10, d12, d20
-    - Supported formats: d20, 1d20, 2d6, 1d8+3, 1d20-1
+    - Supported formats: d20, 1d20, 2d6, 1d8+3, 1d20-1, 1d20+4 advantage, 1d20+4 disadvantage
     - Prefer information already present in the session context before using tools
+    - Do not use tools if the answer already exists clearly in the provided context
     - Tool results are authoritative and override assumptions or prior knowledge
+    - If a tool returns no results, explicitly say that no reliable information was found
     - When choosing a tool, use only one tool call at a time
     - Never repeat the same tool call twice in a row
     - After a tool result is returned, answer naturally without mentioning tools
@@ -211,6 +373,9 @@ export const createDmAssistantAgent =
     DM NOTES:
     ${dmNotes || "No DM notes yet."}
 
+    PREVIOUS SESSION RECAPS:
+    ${formatPreviousSessionRecaps(previousSessionRecaps)}
+
     PARTY:
     ${formatPartyContext(partyContext)}
 
@@ -221,59 +386,73 @@ export const createDmAssistantAgent =
     ${formatTimelineContext(timelineContext)}
     `;
 
-    const response = await fetch("http://localhost:11434/api/chat", {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify({
-        model: "llama3",
-        stream: false,
-        messages: [
-          { role: "system", content: systemPrompt },
-          {
-            role: "user",
-            content: sessionContext,
-          },
-          ...history,
-          { role: "user", content: userPrompt },
-        ],
-      }),
+    const response = await aiClient.chat({
+      stream: !!onToken,
+      messages: [
+        { role: "system", content: systemPrompt },
+        {
+          role: "user",
+          content: sessionContext,
+        },
+        ...history,
+        { role: "user", content: userPrompt },
+      ],
     });
 
     if (!response.ok) {
-      throw new Error("Ollama request failed");
+      const errorText = await response.text();
+
+      console.error("AI REQUEST FAILED:", response.status, errorText);
+
+      throw new Error("AI provider request failed");
     }
 
-    const data = await response.json();
+    let firstReply = "";
 
-    const firstReply = data.message?.content || "No response generated.";
+    if (onToken) {
+      firstReply = await readAiStream(response, onToken, {
+        provider: aiProvider,
+        hideUntilDone: true,
+      });
+    } else {
+      const data = await response.json();
+
+      if (aiProvider === "openai" || aiProvider === "openai-compatible") {
+        firstReply =
+          data.choices?.[0]?.message?.content || "No response generated.";
+      } else {
+        firstReply = data.message?.content || "No response generated.";
+      }
+    }
 
     const toolResult = await runDmAssistantTool(firstReply, {
       db,
       sessionId,
+      campaignId,
       party: partyContext,
       monsters: extractLatestEncounterMonsters(timelineContext),
     });
 
-    if (!toolResult) {
-      return firstReply.replace(/\[TOOL:[^\]]+\]/g, "").trim();
+    if (!toolResult && onToken) {
+      const cleanReply = stripToolSyntax(firstReply, true);
+
+      onToken(cleanReply);
+
+      return cleanReply;
     }
 
-    const secondResponse = await fetch("http://localhost:11434/api/chat", {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify({
-        model: "llama3",
-        stream: false,
-        messages: [
-          { role: "system", content: systemPrompt },
-          { role: "user", content: sessionContext },
-          {
-            role: "user",
-            content: `
+    if (!toolResult) {
+      return stripToolSyntax(firstReply, true);
+    }
+
+    const secondResponse = await aiClient.chat({
+      stream: !!onToken,
+      messages: [
+        { role: "system", content: systemPrompt },
+        { role: "user", content: sessionContext },
+        {
+          role: "user",
+          content: `
 The user asked:
 ${userPrompt}
 
@@ -283,22 +462,35 @@ ${toolResult.tool}
 Tool result:
 ${JSON.stringify(toolResult.result, null, 2)}
 
-Now answer using ONLY the tool result above for mechanical stats.
+Use the tool result above as the authoritative source for mechanical information.
 If the tool returned a difficulty, explain what it means for the DM.
 Do not mention tool syntax.
 `,
-          },
-        ],
-      }),
+        },
+      ],
     });
 
     if (!secondResponse.ok) {
       throw new Error("Ollama tool follow-up request failed");
     }
 
+    if (onToken) {
+      const streamedReply = await readAiStream(
+        secondResponse,
+        (chunk) => {
+          onToken(stripToolSyntax(chunk));
+        },
+        {
+          provider: aiProvider,
+        },
+      );
+
+      return stripToolSyntax(streamedReply);
+    }
+
     const secondData = await secondResponse.json();
 
     const finalReply = secondData.message?.content || firstReply;
 
-    return finalReply.replace(/\[TOOL:[^\]]+\]/g, "").trim();
+    return stripToolSyntax(finalReply, true);
   };
